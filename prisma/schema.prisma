@@ -1,0 +1,190 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  PLAYER
+  ADMIN
+}
+
+enum TournamentStatus {
+  REGISTRATION_OPEN
+  LIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum TournamentFormat {
+  SOLO
+  DUO
+  SQUAD
+}
+
+enum TournamentAccent {
+  PURPLE
+  CYAN
+  ORANGE
+  GREEN
+}
+
+enum RegistrationPaymentStatus {
+  PENDING
+  PAID
+  NOT_REQUIRED
+}
+
+enum WithdrawalStatus {
+  PENDING
+  PAID
+  REJECTED
+}
+
+enum TransactionStatus {
+  COMPLETE
+  PENDING
+  PAID
+  REJECTED
+}
+
+enum TransactionType {
+  TEST_CREDIT
+  TOURNAMENT_ENTRY
+  ENTRY_REFUND
+  WITHDRAWAL_REQUEST
+  WITHDRAWAL_REFUND
+  PRIZE
+}
+
+model User {
+  id                  String              @id @default(cuid())
+  email               String              @unique
+  displayName         String
+  bgmiName            String?
+  bgmiUid             String?
+  passwordHash        String
+  role                UserRole            @default(PLAYER)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  wallet              Wallet?
+  registrations       Registration[]
+  transactions        WalletTransaction[]
+  withdrawals         Withdrawal[]        @relation("WithdrawalOwner")
+  reviewedWithdrawals Withdrawal[]        @relation("WithdrawalReviewer")
+  refreshTokens       RefreshToken[]
+  teamMembers         TeamMember[]
+  wonTournaments      Tournament[]        @relation("TournamentWinner")
+}
+
+model TeamMember {
+  id        String   @id @default(cuid())
+  userId    String
+  uid       String
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, uid])
+  @@index([userId, createdAt])
+}
+
+model Wallet {
+  userId    String   @id
+  balance   Int      @default(0)
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Tournament {
+  id                   String              @id @default(cuid())
+  game                 String
+  title                String
+  format               TournamentFormat
+  startsAt             String
+  entryFee             Int                 @default(0)
+  prizePool            Int
+  registered           Int                 @default(0)
+  capacity             Int
+  status               TournamentStatus    @default(REGISTRATION_OPEN)
+  accent               TournamentAccent    @default(PURPLE)
+  rules                String
+  winnerUserId         String?
+  winner               User?               @relation("TournamentWinner", fields: [winnerUserId], references: [id], onDelete: SetNull)
+  prizeAwarded         Boolean             @default(false)
+  registrationStartsAt DateTime?
+  registrationEndsAt   DateTime?
+  paymentStartsAt      DateTime?
+  paymentEndsAt        DateTime?
+  liveAt               DateTime?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+  registrations        Registration[]
+  transactions         WalletTransaction[]
+
+  @@index([status, startsAt])
+}
+
+model Registration {
+  id            String                    @id @default(cuid())
+  userId        String
+  tournamentId  String
+  createdAt     DateTime                  @default(now())
+  user          User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tournament    Tournament                @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  paymentStatus RegistrationPaymentStatus @default(PAID)
+  paidAt        DateTime?
+
+  @@unique([userId, tournamentId])
+  @@index([tournamentId])
+}
+
+model WalletTransaction {
+  id           String            @id @default(cuid())
+  userId       String
+  tournamentId String?
+  withdrawalId String?           @unique
+  type         TransactionType
+  title        String
+  detail       String
+  amount       Int
+  status       TransactionStatus @default(COMPLETE)
+  createdAt    DateTime          @default(now())
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tournament   Tournament?       @relation(fields: [tournamentId], references: [id], onDelete: SetNull)
+  withdrawal   Withdrawal?       @relation(fields: [withdrawalId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+}
+
+model Withdrawal {
+  id           String             @id @default(cuid())
+  userId       String
+  upiId        String
+  amount       Int
+  status       WithdrawalStatus   @default(PENDING)
+  requestedAt  DateTime           @default(now())
+  reviewedAt   DateTime?
+  reviewedById String?
+  user         User               @relation("WithdrawalOwner", fields: [userId], references: [id], onDelete: Cascade)
+  reviewedBy   User?              @relation("WithdrawalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  transaction  WalletTransaction?
+
+  @@index([status, requestedAt])
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  userId    String
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}

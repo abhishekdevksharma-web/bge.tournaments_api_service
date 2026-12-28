@@ -1,0 +1,3 @@
+ALTER TABLE "User"
+ADD COLUMN "bgmiName" TEXT,
+ADD COLUMN "bgmiUid" TEXT;
