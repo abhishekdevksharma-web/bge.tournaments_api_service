@@ -3,6 +3,8 @@ import {
   RegistrationPaymentStatus,
   TransactionStatus,
   TransactionType,
+  TournamentFormat,
+  TournamentPublicationStatus,
   TournamentStatus,
   UserRole,
   WithdrawalStatus,
@@ -12,6 +14,12 @@ import { z } from 'zod';
 import { requireAuth, requireRole, readUserId } from '../middleware/auth.js';
 import { HttpError } from '../lib/http-error.js';
 import { prisma } from '../lib/prisma.js';
+import {
+  hasUniqueRosterUids,
+  joinTournamentBodySchema,
+  toRegistrationMembers,
+  updateTournamentRosterBodySchema,
+} from '../lib/registration-roster.js';
 import { serializeTournament, serializeTransaction, serializeWithdrawal } from '../lib/serializers.js';
 import { getTournamentPhase, hasTournamentSchedule } from '../lib/tournament-phase.js';
 
@@ -128,12 +136,20 @@ playerRouter.get('/dashboard', async (request, response) => {
   const [wallet, tournaments, registrations, transactions, withdrawals] = await Promise.all([
     prisma.wallet.findUnique({ where: { userId }, select: { balance: true } }),
     prisma.tournament.findMany({
+      where: { publicationStatus: TournamentPublicationStatus.PUBLISHED },
       include: { winner: { select: { displayName: true, email: true } } },
       orderBy: { createdAt: 'desc' },
     }),
     prisma.registration.findMany({
       where: { userId },
-      select: { tournamentId: true, paymentStatus: true },
+      select: {
+        tournamentId: true,
+        paymentStatus: true,
+        teamMembers: {
+          select: { name: true, uid: true, isCaptain: true },
+          orderBy: [{ isCaptain: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        },
+      },
     }),
     prisma.walletTransaction.findMany({
       where: { userId },
@@ -156,6 +172,9 @@ playerRouter.get('/dashboard', async (request, response) => {
     paidTournamentIds: registrations
       .filter((registration) => registration.paymentStatus === RegistrationPaymentStatus.PAID)
       .map((registration) => registration.tournamentId),
+    registrationRosters: Object.fromEntries(
+      registrations.map((registration) => [registration.tournamentId, registration.teamMembers]),
+    ),
     transactions: transactions.map(serializeTransaction),
     withdrawals: withdrawals.map(serializeWithdrawal),
   });
@@ -164,11 +183,22 @@ playerRouter.get('/dashboard', async (request, response) => {
 playerRouter.post('/tournaments/:id/join', async (request, response) => {
   const userId = readUserId(request);
   const tournamentId = z.string().min(1).parse(request.params.id);
+  const { roster, saveTeam = false } = joinTournamentBodySchema.parse(request.body ?? {});
   const result = await prisma.$transaction(
     async (transaction) => {
       const tournament = await transaction.tournament.findUnique({ where: { id: tournamentId } });
-      if (!tournament || getTournamentPhase(tournament) !== 'REGISTRATION_OPEN') {
+      if (
+        !tournament ||
+        tournament.publicationStatus !== TournamentPublicationStatus.PUBLISHED ||
+        getTournamentPhase(tournament) !== 'REGISTRATION_OPEN'
+      ) {
         throw new HttpError(409, 'This tournament is not open for registration.');
+      }
+      if (roster && tournament.format !== TournamentFormat.SQUAD) {
+        throw new HttpError(400, 'A four-player roster can only be submitted for a squad tournament.');
+      }
+      if (roster && !hasUniqueRosterUids(roster)) {
+        throw new HttpError(400, 'Each squad member must have a unique BGMI UID.');
       }
       if (await transaction.registration.findUnique({
         where: { userId_tournamentId: { userId, tournamentId } },
@@ -180,6 +210,7 @@ playerRouter.post('/tournaments/:id/join', async (request, response) => {
       const reservedSlot = await transaction.tournament.updateMany({
         where: {
           id: tournamentId,
+          publicationStatus: TournamentPublicationStatus.PUBLISHED,
           status: { in: [TournamentStatus.REGISTRATION_OPEN, TournamentStatus.LIVE] },
           registered: { lt: tournament.capacity },
         },
@@ -207,12 +238,19 @@ playerRouter.post('/tournaments/:id/join', async (request, response) => {
         : tournament.entryFee > 0
           ? RegistrationPaymentStatus.PAID
           : RegistrationPaymentStatus.NOT_REQUIRED;
+      if (saveTeam && roster) {
+        await transaction.teamMember.deleteMany({ where: { userId } });
+        await transaction.teamMember.createMany({
+          data: roster.teammates.map((member) => ({ ...member, userId })),
+        });
+      }
       await transaction.registration.create({
         data: {
           userId,
           tournamentId,
           paymentStatus,
           ...(!scheduled && tournament.entryFee > 0 ? { paidAt: new Date() } : {}),
+          ...(roster ? { teamMembers: { create: toRegistrationMembers(roster) } } : {}),
         },
       });
       if (!scheduled && tournament.entryFee > 0) {
@@ -232,12 +270,68 @@ playerRouter.post('/tournaments/:id/join', async (request, response) => {
         where: { userId },
         select: { balance: true },
       });
-      return { tournamentId, paymentStatus, balance: wallet.balance };
+      const teamMembers = saveTeam
+        ? await transaction.teamMember.findMany({
+            where: { userId },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            select: { id: true, uid: true, name: true, createdAt: true },
+          })
+        : undefined;
+      return { tournamentId, paymentStatus, balance: wallet.balance, teamMembers };
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
   );
 
   response.status(201).json(result);
+});
+
+playerRouter.patch('/tournaments/:id/registration/roster', async (request, response) => {
+  const userId = readUserId(request);
+  const tournamentId = z.string().min(1).parse(request.params.id);
+  const { roster } = updateTournamentRosterBodySchema.parse(request.body);
+  if (!hasUniqueRosterUids(roster)) {
+    throw new HttpError(400, 'Each squad member must have a unique BGMI UID.');
+  }
+
+  const result = await prisma.$transaction(
+    async (transaction) => {
+      const tournament = await transaction.tournament.findUnique({ where: { id: tournamentId } });
+      if (!tournament || getTournamentPhase(tournament) !== 'REGISTRATION_OPEN') {
+        throw new HttpError(409, 'The squad roster can only be updated while registration is open.');
+      }
+      if (tournament.format !== TournamentFormat.SQUAD) {
+        throw new HttpError(400, 'A squad roster can only be updated for a squad tournament.');
+      }
+
+      const registration = await transaction.registration.findUnique({
+        where: { userId_tournamentId: { userId, tournamentId } },
+        select: { id: true },
+      });
+      if (!registration) {
+        throw new HttpError(404, 'Register for this tournament before adding a squad roster.');
+      }
+
+      await transaction.registration.update({
+        where: { id: registration.id },
+        data: {
+          teamMembers: {
+            deleteMany: {},
+            create: toRegistrationMembers(roster),
+          },
+        },
+      });
+
+      const teamMembers = await transaction.tournamentRegistrationMember.findMany({
+        where: { registrationId: registration.id },
+        select: { name: true, uid: true, isCaptain: true },
+        orderBy: [{ isCaptain: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+      });
+      return { tournamentId, teamMembers };
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+  );
+
+  response.json(result);
 });
 
 playerRouter.post('/tournaments/:id/pay', async (request, response) => {

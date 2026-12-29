@@ -5,6 +5,7 @@ import {
   TransactionType,
   TournamentAccent,
   TournamentFormat,
+  TournamentPublicationStatus,
   TournamentStatus,
   UserRole,
   WithdrawalStatus,
@@ -22,6 +23,7 @@ export const adminRouter = Router();
 
 const games = ['BGMI', 'VALORANT', 'FREE FIRE MAX'] as const;
 const formats = ['Solo', 'Duo', 'Squad'] as const;
+const publicationStatuses = ['REVIEW', 'PUBLISHED'] as const;
 const formatValues: Record<(typeof formats)[number], TournamentFormat> = {
   Solo: TournamentFormat.SOLO,
   Duo: TournamentFormat.DUO,
@@ -35,6 +37,7 @@ const tournamentFields = {
   entryFee: z.number().int().min(0).max(1_000_000),
   prizePool: z.number().int().min(1).max(10_000_000),
   capacity: z.number().int().min(2).max(100_000),
+  publicationStatus: z.enum(publicationStatuses),
 };
 
 const scheduleFieldNames = [
@@ -152,7 +155,8 @@ adminRouter.get('/dashboard', async (_request, response) => {
     stats: {
       openTournaments: tournaments.filter(
         (item) =>
-          item.status === TournamentStatus.REGISTRATION_OPEN || item.status === TournamentStatus.LIVE,
+          item.publicationStatus === TournamentPublicationStatus.PUBLISHED &&
+          (item.status === TournamentStatus.REGISTRATION_OPEN || item.status === TournamentStatus.LIVE),
       ).length,
       activeRegistrations: registrations,
       totalPrizePool: tournaments.reduce((total, item) => total + item.prizePool, 0),
@@ -173,6 +177,10 @@ adminRouter.post('/tournaments', async (request, response) => {
       entryFee: input.entryFee,
       prizePool: input.prizePool,
       capacity: input.capacity,
+      publicationStatus:
+        input.publicationStatus === 'PUBLISHED'
+          ? TournamentPublicationStatus.PUBLISHED
+          : TournamentPublicationStatus.REVIEW,
       registrationStartsAt: new Date(input.registrationStartsAt),
       registrationEndsAt: new Date(input.registrationEndsAt),
       paymentStartsAt: new Date(input.paymentStartsAt),
@@ -214,6 +222,14 @@ adminRouter.patch('/tournaments/:id', async (request, response) => {
       ...(input.entryFee !== undefined ? { entryFee: input.entryFee } : {}),
       ...(input.prizePool !== undefined ? { prizePool: input.prizePool } : {}),
       ...(input.capacity !== undefined ? { capacity: input.capacity } : {}),
+      ...(input.publicationStatus !== undefined
+        ? {
+            publicationStatus:
+              input.publicationStatus === 'PUBLISHED'
+                ? TournamentPublicationStatus.PUBLISHED
+                : TournamentPublicationStatus.REVIEW,
+          }
+        : {}),
       ...(input.registrationStartsAt !== undefined
         ? { registrationStartsAt: new Date(input.registrationStartsAt) }
         : {}),
@@ -272,7 +288,13 @@ adminRouter.get('/tournaments/:id/registrations', async (request, response) => {
 
   const registrations = await prisma.registration.findMany({
     where: { tournamentId: id },
-    include: { user: { select: { displayName: true, email: true } } },
+    include: {
+      user: { select: { displayName: true, email: true } },
+      teamMembers: {
+        select: { name: true, uid: true, isCaptain: true },
+        orderBy: [{ isCaptain: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+      },
+    },
     orderBy: { createdAt: 'asc' },
   });
   response.json(
@@ -280,6 +302,7 @@ adminRouter.get('/tournaments/:id/registrations', async (request, response) => {
       id: registration.id,
       displayName: registration.user.displayName,
       email: registration.user.email,
+      teamMembers: registration.teamMembers,
       registeredAt: registration.createdAt.toISOString(),
       paymentStatus:
         registration.paymentStatus === RegistrationPaymentStatus.NOT_REQUIRED

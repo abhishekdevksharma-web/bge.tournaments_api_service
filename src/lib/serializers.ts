@@ -37,6 +37,7 @@ export function serializeTournament(tournament: TournamentWithWinner) {
     capacity: tournament.capacity,
     status: getTournamentPhaseLabel(phase),
     phase,
+    publicationStatus: tournament.publicationStatus,
     accent: accentLabels[tournament.accent],
     rules: tournament.rules,
     winner: tournament.winner?.displayName,

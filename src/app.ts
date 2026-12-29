@@ -6,6 +6,7 @@ import { env } from './config/env.js';
 import { authRouter } from './routes/auth.js';
 import { playerRouter } from './routes/player.js';
 import { adminRouter } from './routes/admin.js';
+import { siteRouter } from './routes/site.js';
 import { errorHandler } from './middleware/error-handler.js';
 import { HttpError } from './lib/http-error.js';
 
@@ -47,6 +48,7 @@ export function createApp() {
 
   app.get('/health', (_request, response) => response.json({ status: 'ok' }));
   app.use('/api/auth', authLimiter, authRouter);
+  app.use('/api/site', siteRouter);
   app.use('/api/player', playerRouter);
   app.use('/api/admin', adminRouter);
   app.use((_request, _response, next) => next(new HttpError(404, 'Route not found.')));
