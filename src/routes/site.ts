@@ -21,6 +21,12 @@ const registrationLimiter = rateLimit({
 export const websiteRegistrationSchema = z.object({
   tournamentId: z.string().min(1).max(64),
   fullName: z.string().trim().min(2).max(60),
+  phone: z.string()
+    .trim()
+    .min(8)
+    .max(25)
+    .transform((value) => value.replace(/[\s()-]/g, ''))
+    .refine((value) => /^\+?[1-9]\d{7,14}$/.test(value), 'Enter a valid mobile number.'),
   email: z.string().trim().email().max(254),
   termsAccepted: z.literal(true),
 }).strict();
@@ -87,11 +93,13 @@ siteRouter.post('/registrations', registrationLimiter, async (request, response)
       data: {
         tournamentId: tournament.id,
         fullName: input.fullName,
+        phone: input.phone,
         email,
       },
       select: {
         id: true,
         fullName: true,
+        phone: true,
         email: true,
         createdAt: true,
         tournament: { select: { title: true } },
@@ -102,6 +110,7 @@ siteRouter.post('/registrations', registrationLimiter, async (request, response)
   response.status(201).json({
     id: registration.id,
     fullName: registration.fullName,
+    phone: registration.phone,
     email: registration.email,
     tournament: registration.tournament.title,
     submittedAt: registration.createdAt.toISOString(),

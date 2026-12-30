@@ -20,8 +20,16 @@ import {
   toRegistrationMembers,
   updateTournamentRosterBodySchema,
 } from '../lib/registration-roster.js';
+import { canCancelRegistration } from '../lib/registration-policy.js';
 import { serializeTournament, serializeTransaction, serializeWithdrawal } from '../lib/serializers.js';
 import { getTournamentPhase, hasTournamentSchedule } from '../lib/tournament-phase.js';
+import {
+  normalizePhoneNumber,
+  verifyPhoneEmailJwt,
+  verifyPhoneEmailUserJson,
+  verifyPhoneEmailWebAccessToken,
+} from '../lib/phone-email.js';
+import { env } from '../config/env.js';
 
 export const playerRouter = Router();
 
@@ -43,6 +51,13 @@ const teamProfileSchema = z.object({
   bgmiUid: z.string().trim().min(1).max(100),
 });
 const teamMemberIdSchema = z.string().cuid();
+const teamInvitationIdSchema = z.string().cuid();
+const teamInvitationBodySchema = z.object({
+  phone: z.string().trim().min(8).max(24),
+});
+const teamInvitationDecisionSchema = z.object({
+  decision: z.enum(['ACCEPT', 'DECLINE']),
+});
 
 playerRouter.use(requireAuth, requireRole(UserRole.PLAYER));
 
@@ -51,9 +66,51 @@ playerRouter.patch('/profile', async (request, response) => {
   const user = await prisma.user.update({
     where: { id: readUserId(request) },
     data: { displayName },
-    select: { id: true, email: true, displayName: true, role: true },
+    select: { id: true, email: true, phone: true, displayName: true, role: true },
   });
   response.json(user);
+});
+
+playerRouter.post('/phone', async (request, response) => {
+  const input = z.union([
+    z.object({
+      accessToken: z.string().min(1).max(4096),
+      clientId: z.string().trim().min(1).max(256),
+    }),
+    z.object({ accessToken: z.string().min(1).max(4096) }),
+    z.object({ userJsonUrl: z.string().min(1).max(2048) }),
+  ]).parse(request.body);
+  const userId = readUserId(request);
+  const { phone } = 'userJsonUrl' in input
+    ? await verifyPhoneEmailUserJson(input.userJsonUrl)
+    : 'clientId' in input
+      ? await verifyPhoneEmailWebAccessToken(
+        input.accessToken,
+        input.clientId,
+        env.PHONE_EMAIL_API_KEY,
+      )
+      : verifyPhoneEmailJwt(input.accessToken, env.PHONE_EMAIL_API_KEY);
+  const existing = await prisma.user.findUnique({ where: { phone }, select: { id: true } });
+  if (existing && existing.id !== userId) {
+    throw new HttpError(409, 'This verified number is already linked to another BGE account.');
+  }
+
+  try {
+    const user = await prisma.user.update({
+      where: { id: userId },
+      data: { phone, phoneVerifiedAt: new Date() },
+      select: { id: true, email: true, phone: true, displayName: true, role: true },
+    });
+    response.json(user);
+  } catch (cause) {
+    if (
+      cause instanceof Prisma.PrismaClientKnownRequestError &&
+      cause.code === 'P2002'
+    ) {
+      throw new HttpError(409, 'This verified number is already linked to another BGE account.');
+    }
+    throw cause;
+  }
 });
 
 playerRouter.get('/team-members', async (request, response) => {
@@ -68,24 +125,37 @@ playerRouter.get('/team-members', async (request, response) => {
 playerRouter.post('/team-members', async (request, response) => {
   const input = teamMemberSchema.parse(request.body);
   const userId = readUserId(request);
-  const [profile, memberCount] = await Promise.all([
-    prisma.user.findUniqueOrThrow({
-      where: { id: userId },
-      select: { bgmiName: true, bgmiUid: true },
-    }),
-    prisma.teamMember.count({ where: { userId } }),
-  ]);
-  if (!profile.bgmiName || !profile.bgmiUid) {
-    throw new HttpError(409, 'Save your BGMI name and UID before adding teammates.');
+  try {
+    const member = await prisma.$transaction(async (transaction) => {
+      const [profile, memberCount, pendingInvitations] = await Promise.all([
+        transaction.user.findUniqueOrThrow({
+          where: { id: userId },
+          select: { bgmiName: true, bgmiUid: true },
+        }),
+        transaction.teamMember.count({ where: { userId } }),
+        transaction.teamInvitation.count({ where: { senderUserId: userId, status: 'PENDING' } }),
+      ]);
+      if (!profile.bgmiName || !profile.bgmiUid) {
+        throw new HttpError(409, 'Save your BGMI name and UID before adding teammates.');
+      }
+      if (memberCount + pendingInvitations >= MAX_TEAMMATES) {
+        throw new HttpError(409, 'A team can have up to three teammates plus you.');
+      }
+      return transaction.teamMember.create({
+        data: { ...input, userId },
+        select: { id: true, uid: true, name: true, createdAt: true },
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    response.status(201).json(member);
+  } catch (cause) {
+    if (
+      cause instanceof Prisma.PrismaClientKnownRequestError &&
+      (cause.code === 'P2034' || cause.code === 'P2002')
+    ) {
+      throw new HttpError(409, 'This teammate conflicts with a roster change. Refresh and try again.');
+    }
+    throw cause;
   }
-  if (memberCount >= MAX_TEAMMATES) {
-    throw new HttpError(409, 'A team can have up to three teammates plus you.');
-  }
-  const member = await prisma.teamMember.create({
-    data: { ...input, userId },
-    select: { id: true, uid: true, name: true, createdAt: true },
-  });
-  response.status(201).json(member);
 });
 
 playerRouter.patch('/team-members/:id', async (request, response) => {
@@ -110,6 +180,200 @@ playerRouter.delete('/team-members/:id', async (request, response) => {
     where: { id, userId: readUserId(request) },
   });
   if (removed.count !== 1) throw new HttpError(404, 'Team member not found.');
+  response.status(204).end();
+});
+
+playerRouter.get('/team-invitations', async (request, response) => {
+  const userId = readUserId(request);
+  const [incoming, outgoing] = await Promise.all([
+    prisma.teamInvitation.findMany({
+      where: { targetUserId: userId, status: 'PENDING' },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        createdAt: true,
+        sender: { select: { displayName: true, bgmiName: true } },
+      },
+    }),
+    prisma.teamInvitation.findMany({
+      where: { senderUserId: userId, status: 'PENDING' },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        createdAt: true,
+        target: { select: { bgmiName: true, bgmiUid: true } },
+      },
+    }),
+  ]);
+  response.json({
+    incoming: incoming.map(({ id, createdAt, sender }) => ({
+      id,
+      createdAt,
+      senderName: sender.bgmiName ?? sender.displayName,
+    })),
+    outgoing: outgoing.map(({ id, createdAt, target }) => ({
+      id,
+      createdAt,
+      name: target.bgmiName ?? 'BGE player',
+      uid: target.bgmiUid ?? '',
+    })),
+  });
+});
+
+playerRouter.post('/team-invitations', async (request, response) => {
+  const input = teamInvitationBodySchema.parse(request.body);
+  const phone = normalizePhoneNumber(input.phone);
+  if (!phone) {
+    throw new HttpError(400, 'Enter the teammate number with its country code, such as +91.');
+  }
+
+  const senderUserId = readUserId(request);
+  try {
+    const result = await prisma.$transaction(async (transaction) => {
+      const [sender, target, members, pendingInvitations] = await Promise.all([
+        transaction.user.findUniqueOrThrow({
+          where: { id: senderUserId },
+          select: { bgmiName: true, bgmiUid: true },
+        }),
+        transaction.user.findUnique({
+          where: { phone },
+          select: { id: true, bgmiName: true, bgmiUid: true },
+        }),
+        transaction.teamMember.findMany({
+          where: { userId: senderUserId },
+          select: { uid: true },
+        }),
+        transaction.teamInvitation.count({
+          where: { senderUserId, status: 'PENDING' },
+        }),
+      ]);
+      if (!sender.bgmiName || !sender.bgmiUid) {
+        throw new HttpError(409, 'Save your BGMI name and UID before inviting a teammate.');
+      }
+      if (!target || !target.bgmiName || !target.bgmiUid) {
+        throw new HttpError(404, 'No BGE player with saved BGMI details is linked to this verified number.');
+      }
+      if (target.id === senderUserId) {
+        throw new HttpError(400, 'You cannot add your own account as a teammate.');
+      }
+      if (members.length + pendingInvitations >= MAX_TEAMMATES) {
+        throw new HttpError(409, 'A team can have up to three teammates plus you.');
+      }
+      if ([sender.bgmiUid, ...members.map((member) => member.uid)].includes(target.bgmiUid)) {
+        throw new HttpError(409, 'This player is already in your roster.');
+      }
+
+      const existingInvitation = await transaction.teamInvitation.findFirst({
+        where: { senderUserId, targetUserId: target.id, status: 'PENDING' },
+        select: { id: true },
+      });
+      if (existingInvitation) {
+        throw new HttpError(409, 'A teammate request is already pending for this player.');
+      }
+
+      const invitation = await transaction.teamInvitation.create({
+        data: { senderUserId, targetUserId: target.id },
+        select: { id: true, createdAt: true },
+      });
+      return { invitation, target };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    response.status(201).json({
+      id: result.invitation.id,
+      createdAt: result.invitation.createdAt,
+      name: result.target.bgmiName,
+      uid: result.target.bgmiUid,
+    });
+  } catch (cause) {
+    if (
+      cause instanceof Prisma.PrismaClientKnownRequestError &&
+      (cause.code === 'P2034' || cause.code === 'P2002')
+    ) {
+      throw new HttpError(409, 'This teammate request conflicts with a roster change. Refresh and try again.');
+    }
+    throw cause;
+  }
+});
+
+playerRouter.patch('/team-invitations/:id', async (request, response) => {
+  const id = teamInvitationIdSchema.parse(request.params.id);
+  const { decision } = teamInvitationDecisionSchema.parse(request.body);
+  const targetUserId = readUserId(request);
+
+  try {
+    const result = await prisma.$transaction(async (transaction) => {
+      const invitation = await transaction.teamInvitation.findFirst({
+        where: { id, targetUserId, status: 'PENDING' },
+        select: { id: true, senderUserId: true },
+      });
+      if (!invitation) throw new HttpError(404, 'Pending teammate request not found.');
+
+      if (decision === 'DECLINE') {
+        await transaction.teamInvitation.update({
+          where: { id: invitation.id },
+          data: { status: 'DECLINED' },
+        });
+        return { accepted: false };
+      }
+
+      const [senderProfile, targetProfile, members, pendingInvitations] = await Promise.all([
+        transaction.user.findUniqueOrThrow({
+          where: { id: invitation.senderUserId },
+          select: { bgmiUid: true },
+        }),
+        transaction.user.findUniqueOrThrow({
+          where: { id: targetUserId },
+          select: { bgmiName: true, bgmiUid: true },
+        }),
+        transaction.teamMember.findMany({
+          where: { userId: invitation.senderUserId },
+          select: { uid: true },
+        }),
+        transaction.teamInvitation.count({
+          where: { senderUserId: invitation.senderUserId, status: 'PENDING' },
+        }),
+      ]);
+      if (!targetProfile.bgmiName || !targetProfile.bgmiUid) {
+        throw new HttpError(409, 'Save your BGMI name and UID before accepting teammate requests.');
+      }
+      if (members.length + pendingInvitations > MAX_TEAMMATES) {
+        throw new HttpError(409, 'The inviting player’s squad is full.');
+      }
+      if ([senderProfile.bgmiUid, ...members.map((member) => member.uid)].includes(targetProfile.bgmiUid)) {
+        throw new HttpError(409, 'Your BGMI UID is already in this player’s roster.');
+      }
+
+      await transaction.teamMember.create({
+        data: {
+          userId: invitation.senderUserId,
+          name: targetProfile.bgmiName,
+          uid: targetProfile.bgmiUid,
+        },
+      });
+      await transaction.teamInvitation.update({
+        where: { id: invitation.id },
+        data: { status: 'ACCEPTED' },
+      });
+      return { accepted: true };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    response.json(result);
+  } catch (cause) {
+    if (
+      cause instanceof Prisma.PrismaClientKnownRequestError &&
+      (cause.code === 'P2034' || cause.code === 'P2002')
+    ) {
+      throw new HttpError(409, 'This teammate request conflicts with a roster change. Refresh and try again.');
+    }
+    throw cause;
+  }
+});
+
+playerRouter.delete('/team-invitations/:id', async (request, response) => {
+  const id = teamInvitationIdSchema.parse(request.params.id);
+  const removed = await prisma.teamInvitation.updateMany({
+    where: { id, senderUserId: readUserId(request), status: 'PENDING' },
+    data: { status: 'CANCELLED' },
+  });
+  if (removed.count !== 1) throw new HttpError(404, 'Pending teammate request not found.');
   response.status(204).end();
 });
 
@@ -283,6 +547,50 @@ playerRouter.post('/tournaments/:id/join', async (request, response) => {
   );
 
   response.status(201).json(result);
+});
+
+playerRouter.delete('/tournaments/:id/registration', async (request, response) => {
+  const userId = readUserId(request);
+  const tournamentId = z.string().min(1).parse(request.params.id);
+  const result = await prisma.$transaction(
+    async (transaction) => {
+      const tournament = await transaction.tournament.findUnique({ where: { id: tournamentId } });
+      if (!tournament || tournament.publicationStatus !== TournamentPublicationStatus.PUBLISHED) {
+        throw new HttpError(404, 'Tournament not found.');
+      }
+
+      const registration = await transaction.registration.findUnique({
+        where: { userId_tournamentId: { userId, tournamentId } },
+        select: { id: true, paymentStatus: true },
+      });
+      if (!registration) throw new HttpError(404, 'You are not registered for this tournament.');
+      if (!canCancelRegistration(getTournamentPhase(tournament), registration.paymentStatus)) {
+        throw new HttpError(409, 'Registration can only be cancelled before payment and before the tournament starts.');
+      }
+
+      const releasedSlot = await transaction.tournament.updateMany({
+        where: {
+          id: tournamentId,
+          publicationStatus: TournamentPublicationStatus.PUBLISHED,
+          registered: { gt: 0 },
+        },
+        data: { registered: { decrement: 1 } },
+      });
+      if (releasedSlot.count !== 1) {
+        throw new HttpError(409, 'This registration has already changed.');
+      }
+
+      await transaction.registration.delete({ where: { id: registration.id } });
+      const updatedTournament = await transaction.tournament.findUniqueOrThrow({
+        where: { id: tournamentId },
+        select: { registered: true },
+      });
+      return { tournamentId, registered: updatedTournament.registered };
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+  );
+
+  response.json(result);
 });
 
 playerRouter.patch('/tournaments/:id/registration/roster', async (request, response) => {

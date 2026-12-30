@@ -6,6 +6,7 @@ const environmentSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65_535).default(4000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   ALLOWED_ORIGINS: z.string().optional(),
+  PHONE_EMAIL_API_KEY: z.string().min(1).optional(),
   JWT_ACCESS_SECRET: z.string().min(32, 'JWT_ACCESS_SECRET must be at least 32 characters'),
   ADMIN_EMAIL: z.string().email().optional(),
   ADMIN_PASSWORD: z

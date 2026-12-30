@@ -4,9 +4,9 @@ import type { User } from '@prisma/client';
 import { env } from '../config/env.js';
 
 const ACCESS_TOKEN_LIFETIME = '1d';
-const REFRESH_TOKEN_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+export const REFRESH_TOKEN_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 
-export type PublicUser = Pick<User, 'id' | 'email' | 'displayName' | 'role'>;
+export type PublicUser = Pick<User, 'id' | 'email' | 'phone' | 'displayName' | 'role'>;
 
 export function createAccessToken(user: Pick<User, 'id' | 'role'>): string {
   return jwt.sign(
