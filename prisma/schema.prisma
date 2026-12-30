@@ -171,19 +171,22 @@ model Registration {
   paymentStatus RegistrationPaymentStatus      @default(PAID)
   paidAt        DateTime?
   teamMembers   TournamentRegistrationMember[]
+  websiteRegistration WebsiteRegistration?
 
   @@unique([userId, tournamentId])
   @@index([tournamentId])
 }
 
 model WebsiteRegistration {
-  id           String     @id @default(cuid())
-  tournamentId String
-  fullName     String
-  phone        String?
-  email        String
-  createdAt    DateTime   @default(now())
-  tournament   Tournament @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  id             String        @id @default(cuid())
+  tournamentId   String
+  fullName       String
+  phone          String?
+  email          String
+  registrationId String?       @unique
+  createdAt      DateTime      @default(now())
+  tournament     Tournament   @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  registration   Registration? @relation(fields: [registrationId], references: [id], onDelete: SetNull)
 
   @@unique([tournamentId, email])
   @@index([tournamentId, createdAt])

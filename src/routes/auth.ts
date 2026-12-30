@@ -1,16 +1,19 @@
 import { Router } from 'express';
-import { Prisma, UserRole } from '@prisma/client';
+import {
+  Prisma,
+  TournamentPublicationStatus,
+  TournamentStatus,
+  UserRole,
+} from '@prisma/client';
 import { z } from 'zod';
 import { requireAuth, readUserId } from '../middleware/auth.js';
 import { HttpError } from '../lib/http-error.js';
 import { normalizeEmail, hashPassword, verifyPassword } from '../lib/password.js';
 import { prisma } from '../lib/prisma.js';
 import {
-  verifyPhoneEmailJwt,
-  verifyPhoneEmailUserJson,
-  verifyPhoneEmailWebAccessToken,
-} from '../lib/phone-email.js';
-import { env } from '../config/env.js';
+  canSeedWebsiteRegistration,
+  websiteRegistrationPaymentStatus,
+} from '../lib/website-registration-seed.js';
 import {
   createAccessToken,
   createRefreshToken,
@@ -44,19 +47,6 @@ const refreshSchema = z.object({
   role: z.nativeEnum(UserRole),
 });
 
-const phoneSessionSchema = z.object({
-  accessToken: z.string().min(1).max(4096),
-  displayName: z.string().trim().min(2).max(60).optional(),
-});
-
-const webPhoneSessionSchema = z.union([
-  z.object({
-    accessToken: z.string().min(1).max(4096),
-    clientId: z.string().trim().min(1).max(256),
-  }),
-  z.object({ userJsonUrl: z.string().min(1).max(2048) }),
-]);
-
 const publicUserSelect = { id: true, email: true, phone: true, displayName: true, role: true } as const;
 
 function createSessionResponse(user: PublicUser, refreshToken: string) {
@@ -81,45 +71,6 @@ function sendSessionResponse(
   response.status(status).json({ user: session.user, accessToken: session.accessToken });
 }
 
-async function createPhoneSession(phone: string, displayName = 'Player') {
-  let user = await prisma.user.findUnique({ where: { phone } });
-  if (!user) {
-    try {
-      user = await prisma.user.create({
-        data: {
-          phone,
-          phoneVerifiedAt: new Date(),
-          displayName,
-          role: UserRole.PLAYER,
-          wallet: { create: { balance: 0 } },
-        },
-      });
-    } catch (cause) {
-      if (!(cause instanceof Prisma.PrismaClientKnownRequestError) || cause.code !== 'P2002') {
-        throw cause;
-      }
-      user = await prisma.user.findUnique({ where: { phone } });
-      if (!user) throw cause;
-    }
-  }
-  if (user.role !== UserRole.PLAYER) {
-    throw new HttpError(403, 'This phone number is linked to an admin account.');
-  }
-
-  const refreshToken = createRefreshToken();
-  await prisma.refreshToken.create({
-    data: {
-      tokenHash: hashRefreshToken(refreshToken),
-      userId: user.id,
-      expiresAt: refreshTokenExpiry(),
-    },
-  });
-  return createSessionResponse(
-    { id: user.id, email: user.email, phone: user.phone, displayName: user.displayName, role: user.role },
-    refreshToken,
-  );
-}
-
 authRouter.post('/register', async (request, response) => {
   const input = registerSchema.parse(request.body);
   const email = normalizeEmail(input.email);
@@ -127,16 +78,57 @@ authRouter.post('/register', async (request, response) => {
   const refreshToken = createRefreshToken();
 
   const user = await prisma.$transaction(async (transaction) => {
+    const pendingWebsiteRegistrations = await transaction.websiteRegistration.findMany({
+      where: { email, registrationId: null },
+      include: { tournament: true },
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+    });
+    const seededProfile = pendingWebsiteRegistrations[0];
+    const websitePhone = pendingWebsiteRegistrations.find(({ phone }) => phone)?.phone ?? null;
+    const existingPhone = websitePhone
+      ? await transaction.user.findUnique({ where: { phone: websitePhone }, select: { id: true } })
+      : null;
     const created = await transaction.user.create({
       data: {
         email,
-        displayName: input.displayName,
+        displayName: seededProfile?.fullName ?? input.displayName,
+        ...(websitePhone && !existingPhone ? { phone: websitePhone } : {}),
         passwordHash,
         role: UserRole.PLAYER,
         wallet: { create: { balance: 0 } },
       },
       select: publicUserSelect,
     });
+
+    for (const websiteRegistration of pendingWebsiteRegistrations) {
+      const { tournament } = websiteRegistration;
+      if (!canSeedWebsiteRegistration(tournament)) continue;
+
+      const reservedSlot = await transaction.tournament.updateMany({
+        where: {
+          id: tournament.id,
+          publicationStatus: TournamentPublicationStatus.PUBLISHED,
+          status: TournamentStatus.REGISTRATION_OPEN,
+          registered: { lt: tournament.capacity },
+        },
+        data: { registered: { increment: 1 } },
+      });
+      if (reservedSlot.count !== 1) continue;
+
+      const registration = await transaction.registration.create({
+        data: {
+          userId: created.id,
+          tournamentId: tournament.id,
+          paymentStatus: websiteRegistrationPaymentStatus(tournament.entryFee),
+        },
+        select: { id: true },
+      });
+      await transaction.websiteRegistration.update({
+        where: { id: websiteRegistration.id },
+        data: { registrationId: registration.id },
+      });
+    }
+
     await transaction.refreshToken.create({
       data: {
         tokenHash: hashRefreshToken(refreshToken),
@@ -145,7 +137,7 @@ authRouter.post('/register', async (request, response) => {
       },
     });
     return created;
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
   sendSessionResponse(request, response, createSessionResponse(user, refreshToken), 201);
 });
@@ -180,36 +172,6 @@ authRouter.post('/login', async (request, response) => {
       { id: user.id, email: user.email, phone: user.phone, displayName: user.displayName, role: user.role },
       refreshToken,
     ),
-  );
-});
-
-authRouter.post('/phone-session', async (request, response) => {
-  const input = phoneSessionSchema.parse(request.body);
-  const { phone, displayName: verifiedDisplayName } = verifyPhoneEmailJwt(
-    input.accessToken,
-    env.PHONE_EMAIL_API_KEY,
-  );
-
-  sendSessionResponse(
-    request,
-    response,
-    await createPhoneSession(phone, verifiedDisplayName ?? input.displayName ?? 'Player'),
-  );
-});
-
-authRouter.post('/phone-session-web', async (request, response) => {
-  const input = webPhoneSessionSchema.parse(request.body);
-  const { phone, displayName } = 'userJsonUrl' in input
-    ? await verifyPhoneEmailUserJson(input.userJsonUrl)
-    : await verifyPhoneEmailWebAccessToken(
-      input.accessToken,
-      input.clientId,
-      env.PHONE_EMAIL_API_KEY,
-    );
-  sendSessionResponse(
-    request,
-    response,
-    await createPhoneSession(phone, displayName ?? 'Player'),
   );
 });
 

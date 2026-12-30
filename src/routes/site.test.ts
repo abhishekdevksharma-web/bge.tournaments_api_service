@@ -17,6 +17,15 @@ test('website registration accepts only the requested details and accepted terms
     assert.equal(result.data.phone, '+919876543210');
     assert.equal(result.data.email, 'player@example.com');
   }
+
+  const withoutPrefix = websiteRegistrationSchema.safeParse({
+    tournamentId: 'tournament-1',
+    fullName: 'Player One',
+    phone: '919876543210',
+    email: 'player@example.com',
+    termsAccepted: true,
+  });
+  assert.equal(withoutPrefix.success, false);
 });
 
 test('website registration requires a valid mobile number and fair-play consent', () => {

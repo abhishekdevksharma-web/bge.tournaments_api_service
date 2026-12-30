@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
-import { TournamentPublicationStatus, TournamentStatus } from '@prisma/client';
+import { Prisma, TournamentPublicationStatus, TournamentStatus } from '@prisma/client';
 import { z } from 'zod';
 import { normalizeEmail } from '../lib/password.js';
 import { HttpError } from '../lib/http-error.js';
@@ -26,7 +26,7 @@ export const websiteRegistrationSchema = z.object({
     .min(8)
     .max(25)
     .transform((value) => value.replace(/[\s()-]/g, ''))
-    .refine((value) => /^\+?[1-9]\d{7,14}$/.test(value), 'Enter a valid mobile number.'),
+    .refine((value) => /^\+[1-9]\d{7,14}$/.test(value), 'Enter a valid mobile number.'),
   email: z.string().trim().email().max(254),
   termsAccepted: z.literal(true),
 }).strict();
@@ -52,7 +52,13 @@ siteRouter.post('/registrations', registrationLimiter, async (request, response)
   const input = websiteRegistrationSchema.parse(request.body);
   const email = normalizeEmail(input.email);
 
-  const registration = await prisma.$transaction(async (transaction) => {
+  const result = await prisma.$transaction(async (transaction) => {
+    const existingAccount = await transaction.user.findFirst({
+      where: { OR: [{ email }, { phone: input.phone }] },
+      select: { id: true },
+    });
+    if (existingAccount) return { status: 'ACCOUNT_EXISTS' as const };
+
     const tournament = await transaction.tournament.findUnique({
       where: { id: input.tournamentId },
     });
@@ -68,25 +74,8 @@ siteRouter.post('/registrations', registrationLimiter, async (request, response)
       where: { tournamentId_email: { tournamentId: tournament.id, email } },
       select: { id: true },
     });
-    const existingPlayerRegistration = await transaction.registration.findFirst({
-      where: { tournamentId: tournament.id, user: { email } },
-      select: { id: true },
-    });
-    if (existingWebsiteRegistration || existingPlayerRegistration) {
-      throw new HttpError(409, 'This email is already registered for the tournament.');
-    }
-
-    const reservedSlot = await transaction.tournament.updateMany({
-      where: {
-        id: tournament.id,
-        publicationStatus: TournamentPublicationStatus.PUBLISHED,
-        status: TournamentStatus.REGISTRATION_OPEN,
-        registered: { lt: tournament.capacity },
-      },
-      data: { registered: { increment: 1 } },
-    });
-    if (reservedSlot.count !== 1) {
-      throw new HttpError(409, 'This tournament is full or no longer open.');
+    if (existingWebsiteRegistration) {
+      throw new HttpError(409, 'Your website details are already saved for this tournament.');
     }
 
     return transaction.websiteRegistration.create({
@@ -105,14 +94,20 @@ siteRouter.post('/registrations', registrationLimiter, async (request, response)
         tournament: { select: { title: true } },
       },
     });
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+
+  if ('status' in result) {
+    response.status(200).json(result);
+    return;
+  }
 
   response.status(201).json({
-    id: registration.id,
-    fullName: registration.fullName,
-    phone: registration.phone,
-    email: registration.email,
-    tournament: registration.tournament.title,
-    submittedAt: registration.createdAt.toISOString(),
+    status: 'SAVED',
+    id: result.id,
+    fullName: result.fullName,
+    phone: result.phone,
+    email: result.email,
+    tournament: result.tournament.title,
+    submittedAt: result.createdAt.toISOString(),
   });
 });
