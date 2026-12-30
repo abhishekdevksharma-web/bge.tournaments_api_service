@@ -63,12 +63,11 @@ function sendSessionResponse(
   session: ReturnType<typeof createSessionResponse>,
   status = 200,
 ) {
-  if (!usesCookieSession(request)) {
-    response.status(status).json(session);
-    return;
+  if (usesCookieSession(request)) {
+    setRefreshCookie(response, session.refreshToken);
   }
-  setRefreshCookie(response, session.refreshToken);
-  response.status(status).json({ user: session.user, accessToken: session.accessToken });
+  // The web app keeps this fallback in sessionStorage when the browser blocks cross-site cookies.
+  response.status(status).json(session);
 }
 
 authRouter.post('/register', async (request, response) => {
